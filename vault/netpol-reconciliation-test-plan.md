@@ -1,7 +1,5 @@
 # NetworkPolicy Reconciliation & Drift Tests — What We Test and How
 
-A reviewer's guide to the specs in `test/e2e/operator.go`. Traffic-blocking specs are covered separately; this document covers the reconciliation and drift-recovery specs only.
-
 ## Object under test
 
 One NetworkPolicy: `run-once-duration-override-operand` in namespace `openshift-run-once-duration-override-operator` — the deny-all policy the operator deploys. These specs prove the operator keeps it correct no matter how it gets broken.
@@ -15,7 +13,6 @@ One NetworkPolicy: `run-once-duration-override-operand` in namespace `openshift-
 - `PolicyTypes` = `[Ingress, Egress]`
 - pod selector label `runoncedurationoverride=true`
 - zero ingress rules, zero egress rules
-- *(planned)* controller ownerReference to the operator CR `cluster`
 
 Because every recovery spec ends with this check, we always prove the policy came back **correct** — not just back.
 
@@ -45,13 +42,6 @@ Because every recovery spec ends with this check, we always prove the policy cam
 - **How (`g.By` steps):** `scaleOperator(0)` → wait until operator pods are gone → tamper the same fields as spec 1 → `scaleOperator(1)` → wait for `ReadyReplicas ≥ 1`.
 - **Assert:** `Eventually` the tampered fields are gone, then the full spec verify.
 - **Proves:** drift that accumulates while the operator is down is corrected when it starts again.
-
-## Planned additions (same style, same helpers)
-
-1. **Safety net in spec 4:** after tampering at 0 replicas, assert the tamper is *still present* after 15 s, before scaling up. No operator is running, so nothing can revert it — this step proves the spec would fail if reconciliation were broken, so a pass means something.
-2. **New spec `should recreate a deleted NetworkPolicy after operator restart`:** scale 0 → delete → scale 1 → assert recreate with correct spec. Covers the one drift shape not tested today (deletion while down).
-3. **OwnerReference check in `verifyExpectedNetworkPolicySpec`** (three lines): if the policy ever loses its ownerReference, the operator's watch stops seeing it — recovery would silently stop working while these specs stay green. Adding it to the one shared helper covers every spec at once.
-4. *(optional)* **New spec `should not rewrite an unchanged NetworkPolicy`:** record `resourceVersion`, force one reconcile, assert it is unchanged — proves the operator doesn't churn writes when nothing is wrong.
 
 ## Rules the test code follows
 
