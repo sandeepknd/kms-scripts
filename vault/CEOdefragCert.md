@@ -3392,3 +3392,1749 @@ The etcd cluster never loses quorum.
 5. **Quorum preservation** — With only 1 of 3 nodes affected and automatically rolled back, the etcd cluster never loses quorum. The cluster remains fully operational throughout the entire failure-and-retry cycle.
 
 6. **Observability** — Every failure is recorded in the `NodeStatus` with structured fields (`LastFailedRevision`, `LastFailedReason`, `LastFailedRevisionErrors`, `LastFallbackCount`), making it easy to diagnose via `oc get etcd -o yaml`.
+
+---
+
+## 17. How Controllers Are Spawned as Goroutines
+
+This section traces the complete goroutine spawning chain — from the binary's `main()` to each controller's worker goroutines.
+
+### 17.1 Level 1: `main()` → Cobra Command
+
+The operator binary starts with a standard `main()` that constructs a Cobra command tree:
+
+**Source**: `cmd/cluster-etcd-operator/main.go` (lines 35–84)
+
+```go
+func main() {
+    // ...
+    command := NewSSCSCommand(context.Background())
+    if err := command.Execute(); err != nil {
+        os.Exit(1)
+    }
+}
+
+func NewSSCSCommand(ctx context.Context) *cobra.Command {
+    cmd := &cobra.Command{Use: "cluster-etcd-operator"}
+    cmd.AddCommand(operatorcmd.NewOperator())   // ← the "operator" subcommand
+    cmd.AddCommand(installerpod.NewInstaller(ctx))
+    cmd.AddCommand(prune.NewPrune())
+    // ...
+}
+```
+
+### 17.2 Level 2: `controllercmd` → Leader Election → `startFunc`
+
+The `operator` subcommand registers `operator.RunOperator` as the `StartFunc`:
+
+**Source**: `pkg/cmd/operator/cmd.go` (lines 19–30)
+
+```go
+func NewOperator() *cobra.Command {
+    cmd := controllercmd.
+        NewControllerCommandConfig("openshift-cluster-etcd-operator", version.Get(), operator.RunOperator, clock.RealClock{}).
+        // ...
+        NewCommandWithContext(context.Background())
+}
+```
+
+The `controllercmd` framework first wins **leader election**, then calls `startFunc` inside a goroutine:
+
+**Source**: `vendor/github.com/openshift/library-go/pkg/controller/controllercmd/builder.go` (lines 398–406)
+
+```go
+func (b ControllerBuilder) getOnStartedLeadingFunc(...) func(ctx context.Context) {
+    return func(ctx context.Context) {
+        stoppedCh := make(chan struct{})
+        go func() {                              // ← goroutine: RunOperator
+            defer close(stoppedCh)
+            if err := b.startFunc(ctx, controllerContext); err != nil {
+                b.nonZeroExitFn(...)
+            }
+        }()
+    }
+}
+```
+
+### 17.3 Level 3: `RunOperator` → Spawns Each Controller as `go`
+
+`RunOperator` constructs all controllers, starts all informers, then launches each controller as a **separate goroutine**:
+
+**Source**: `pkg/operator/starter.go` (lines 638–666)
+
+```go
+func RunOperator(ctx context.Context, controllerContext *controllercmd.ControllerContext) error {
+    // ... (construct all controllers and informers)
+
+    // Start informers first
+    go controlPlaneNodeInformer.Run(ctx.Done())
+    go etcdNamespaceInformer.Run(ctx.Done())
+    dynamicInformers.Start(ctx.Done())
+    operatorInformers.Start(ctx.Done())
+    clusterInformers.Start(ctx.Done())
+    kubeInformersForNamespaces.Start(ctx.Done())
+    configInformers.Start(ctx.Done())
+
+    // Launch every controller as its own goroutine
+    go fsyncMetricController.Run(ctx, 1)
+    go staticResourceController.Run(ctx, 1)
+    go targetConfigReconciler.Run(ctx, 1)
+    go etcdCertSignerController.Run(ctx, 1)
+    go etcdCertCleanerController.Run(ctx, 1)
+    go etcdEndpointsController.Run(ctx, 1)
+    go resourceSyncController.Run(ctx, 1)
+    go statusController.Run(ctx, 1)
+    go configObserver.Run(ctx, 1)
+    go clusterMemberController.Run(ctx, 1)
+    go etcdMembersController.Run(ctx, 1)
+    go bootstrapTeardownController.Run(ctx, 1)
+    go unsupportedConfigOverridesController.Run(ctx, 1)
+    go scriptController.Run(ctx, 1)
+    go defragController.Run(ctx, 1)
+
+    go envVarController.Run(1, ctx.Done())
+    go staticPodControllers.Start(ctx)   // ← the ControllerManager
+
+    <-ctx.Done()     // block forever until shutdown
+    return nil
+}
+```
+
+The `1` passed to each `.Run(ctx, 1)` is the **number of worker goroutines** per controller.
+
+### 17.4 Level 4: `ControllerManager.Start` → Spawns the Static Pod Controllers
+
+The `staticPodControllers` variable is a `ControllerManager` built from `ToControllers()`. Its `Start` method spawns **each managed controller as a goroutine**:
+
+**Source**: `vendor/github.com/openshift/library-go/pkg/controller/manager/controller_manager.go` (lines 47–56)
+
+```go
+func (c controllerManager) Start(ctx context.Context) {
+    var wg sync.WaitGroup
+    wg.Add(len(c.controllers))
+    for i := range c.controllers {
+        go func(index int) {                     // ← one goroutine per controller
+            defer klog.Infof("%s controller terminated", c.controllers[index].name)
+            defer wg.Done()
+            c.controllers[index].run(ctx, c.controllers[index].workersCount)
+        }(i)
+    }
+    wg.Wait()   // blocks until ALL controllers terminate
+}
+```
+
+The controllers registered inside `staticPodControllers` (added via `ToControllers()` in `controllers.go` lines 233–432) are:
+
+| # | Controller | Workers | Purpose |
+|---|-----------|---------|---------|
+| 1 | `RevisionController` | 1 | Detects config changes, creates revision snapshots |
+| 2 | `InstallerController` | 1 | Creates installer pods to write manifests to nodes |
+| 3 | `InstallerStateController` | 1 | Reports installer pod status |
+| 4 | `StaticPodStateController` | 1 | Tracks static pod readiness and version |
+| 5 | `PruneController` | 1 | Garbage collects old revision directories |
+| 6 | `StartupMonitorConditionController` | 1 | Reports startup monitor degraded conditions |
+| 7 | `StaticPodFallbackController` | 1 | Reports fallback conditions |
+| 8 | `NodeController` | 1 | Manages node status entries |
+| 9 | `BackingResourceController` | 1 | Ensures installer ServiceAccount and RBAC |
+| 10 | `UnsupportedConfigOverridesController` | 1 | Handles unsupported overrides |
+| 11 | `LogLevelController` | 1 | Manages log level |
+| 12 | `GuardController` | 1 | Manages PDB guard pods |
+| 13 | `MissingStaticPodController` | 1 | Detects missing static pods |
+
+### 17.5 Level 5: Each Controller's `Run` → Spawns Worker Goroutines
+
+When each controller's `.Run(ctx, 1)` is called, the `baseController.Run` starts:
+
+1. **Cache sync** — blocks until all informers are synced (up to 10 minutes)
+2. **Worker goroutines** — one per `workers` count
+3. **Resync timer goroutine** — periodic enqueue
+
+**Source**: `vendor/github.com/openshift/library-go/pkg/controller/factory/base_controller.go` (lines 87–151)
+
+```go
+func (c *baseController) Run(ctx context.Context, workers int) {
+    defer utilruntime.HandleCrash(c.degradedPanicHandler)
+
+    // 1. Wait for caches to sync (up to 10 min)
+    err := waitForNamedCacheSync(c.name, cacheSyncCtx.Done(), c.cachesToSync...)
+
+    // 2. Start worker goroutines
+    for i := 1; i <= workers; i++ {
+        klog.Infof("Starting #%d worker of %s controller ...", i, c.name)
+        workerWg.Add(1)
+        go func() {                          // ← worker goroutine
+            defer workerWg.Done()
+            c.runWorker(queueContext)         // loops: dequeue → sync → repeat
+        }()
+    }
+
+    // 3. Periodic resync goroutine
+    if c.resyncEvery > 0 {
+        workerWg.Add(1)
+        go func() {                          // ← resync goroutine
+            defer workerWg.Done()
+            wait.UntilWithContext(ctx, func(ctx context.Context) {
+                c.syncContext.Queue().Add(DefaultQueueKey)
+            }, c.resyncEvery)
+        }()
+    }
+
+    <-ctx.Done()                             // block until context cancelled
+    c.syncContext.Queue().ShutDown()
+    queueContextCancel()
+}
+```
+
+### 17.6 Complete Goroutine Tree
+
+```
+main() goroutine
+  │
+  └─ controllercmd: leader election
+       │
+       └─ go RunOperator                               ← goroutine
+            │
+            ├─ go controlPlaneNodeInformer.Run()        ← informer goroutine
+            ├─ go etcdNamespaceInformer.Run()           ← informer goroutine
+            ├─ dynamicInformers.Start()                 ← spawns N informer goroutines
+            ├─ operatorInformers.Start()                ← spawns N informer goroutines
+            ├─ kubeInformersForNamespaces.Start()       ← spawns N informer goroutines
+            ├─ configInformers.Start()                  ← spawns N informer goroutines
+            │
+            ├─ go targetConfigReconciler.Run(ctx, 1)    ← controller goroutine
+            │    ├─ go worker #1                        ← worker goroutine
+            │    └─ go resync timer                     ← resync goroutine
+            │
+            ├─ go etcdCertSignerController.Run(ctx, 1)
+            │    ├─ go worker #1
+            │    └─ go resync timer
+            │
+            ├─ go defragController.Run(ctx, 1)
+            │    ├─ go worker #1
+            │    └─ go resync timer
+            │
+            ├─ ... (12 more individual controllers)
+            │
+            └─ go staticPodControllers.Start(ctx)       ← ControllerManager goroutine
+                 │
+                 ├─ go RevisionController.Run(ctx, 1)
+                 │    ├─ go worker #1                   ← dequeue → sync loop
+                 │    └─ go resync timer (1 min)
+                 │
+                 ├─ go InstallerController.Run(ctx, 1)
+                 │    ├─ go worker #1
+                 │    └─ go resync timer
+                 │
+                 ├─ go PruneController.Run(ctx, 1)
+                 │    ├─ go worker #1
+                 │    └─ go resync timer
+                 │
+                 ├─ go StaticPodStateController.Run(ctx, 1)
+                 ├─ go InstallerStateController.Run(ctx, 1)
+                 ├─ go NodeController.Run(ctx, 1)
+                 ├─ go GuardController.Run(ctx, 1)
+                 └─ ... (6 more managed controllers)
+```
+
+In total, the single `cluster-etcd-operator` process runs roughly **~30 controller goroutines**, each with its own **worker goroutine(s)** and **resync timer goroutine** — plus all the **informer goroutines** (each informer has a Reflector goroutine doing LIST+WATCH, a processor goroutine distributing events, and per-listener goroutines).
+
+---
+
+## 18. Go Channels Used in the Controller/Informer Pipeline
+
+The entire pipeline uses **six distinct categories of Go channels** for goroutine coordination. There are no external message brokers — all communication is via native Go `chan` types and `sync.Cond`.
+
+### 18.1 Channel #1: The Watch Event Channel (`watch.Interface.ResultChan()`)
+
+This channel carries events from the kube-apiserver HTTP/2 stream into the Reflector.
+
+**Source**: `vendor/k8s.io/apimachinery/pkg/watch/watch.go` (lines 30–51)
+
+```go
+type Interface interface {
+    Stop()
+    ResultChan() <-chan Event
+}
+```
+
+A background goroutine in the HTTP client decodes JSON/protobuf frames from the streaming response and pushes `watch.Event` structs into this channel. The Reflector's `handleWatch` reads from it:
+
+```go
+for event := range w.ResultChan() {    // blocks on this channel
+    switch event.Type {
+    case watch.Modified:
+        store.Update(event.Object)
+    }
+}
+```
+
+**Type**: `chan watch.Event` — created by the HTTP watch client.
+
+### 18.2 Channel #2: The Listener Notification Channels (`addCh`, `nextCh`, `done`)
+
+Each `processorListener` (one per registered event handler per informer) has **three channels** for its internal producer-consumer pipeline:
+
+**Source**: `vendor/k8s.io/client-go/tools/cache/shared_informer.go` (lines 1211–1216)
+
+```go
+type processorListener struct {
+    nextCh chan interface{}
+    addCh  chan interface{}
+    done   chan struct{}
+    handler ResourceEventHandler
+    // ...
+}
+```
+
+All three are created as **unbuffered** channels:
+
+```go
+// shared_informer.go lines 1272–1274
+nextCh: make(chan interface{}),
+addCh:  make(chan interface{}),
+done:   make(chan struct{}),
+```
+
+These form a **three-goroutine pipeline** within each listener:
+
+**`addCh`** — The `sharedProcessor.distribute()` sends notifications into this channel:
+
+```go
+// shared_informer.go lines 1289–1294
+func (p *processorListener) add(notification interface{}) {
+    p.addCh <- notification    // blocks until pop() goroutine reads it
+}
+```
+
+**`pop()` goroutine** — Reads from `addCh`, buffers in a ring buffer, writes to `nextCh`. Uses a `select` to simultaneously send and receive:
+
+```go
+// shared_informer.go lines 1296–1326
+func (p *processorListener) pop() {
+    defer close(p.nextCh)     // Tell .run() to stop
+    defer close(p.done)       // Tell .watchSynced() to stop
+
+    var nextCh chan<- interface{}
+    var notification interface{}
+    for {
+        select {
+        case nextCh <- notification:              // send to run() goroutine
+            notification, ok = p.pendingNotifications.ReadOne()
+            if !ok {
+                nextCh = nil                      // nothing to send, disable this case
+            }
+        case notificationToAdd, ok := <-p.addCh:  // receive from distribute()
+            if !ok { return }
+            if notification == nil {
+                notification = notificationToAdd
+                nextCh = p.nextCh                 // enable sending
+            } else {
+                p.pendingNotifications.WriteOne(notificationToAdd)  // buffer overflow
+            }
+        }
+    }
+}
+```
+
+**`nextCh`** — The `run()` goroutine reads from this and calls the actual handler:
+
+```go
+// shared_informer.go lines 1330–1371
+func (p *processorListener) run() {
+    for next := range p.nextCh {         // blocks until pop() sends something
+        switch notification := next.(type) {
+        case updateNotification:
+            p.handler.OnUpdate(notification.oldObj, notification.newObj)
+        case addNotification:
+            p.handler.OnAdd(notification.newObj, notification.isInInitialList)
+        case deleteNotification:
+            p.handler.OnDelete(notification.oldObj)
+        }
+    }
+}
+```
+
+**`done`** — A signal channel, closed by `pop()` when it exits:
+
+```go
+// shared_informer.go lines 1374–1381
+func (p *processorListener) watchSynced() {
+    select {
+    case <-p.upstreamHasSynced.Done():
+        p.syncTracker.UpstreamHasSynced()
+    case <-p.done:    // gives up waiting if listener is shutting down
+    }
+}
+```
+
+### 18.3 "Channel" #3: The Work Queue (`sync.Cond`, Not a Channel)
+
+The core work queue does **NOT** use a Go channel. It uses `sync.Cond` (a condition variable):
+
+**Source**: `vendor/k8s.io/client-go/util/workqueue/queue.go` (lines 164–172)
+
+```go
+func newQueue[T comparable](...) *Typed[T] {
+    t := &Typed[T]{
+        queue:      queue,           // Go slice (FIFO)
+        dirty:      sets.Set[T]{},   // deduplication set
+        processing: sets.Set[T]{},   // in-flight items
+        cond:       sync.NewCond(&sync.Mutex{}),   // ← condition variable
+        stopCh:     make(chan struct{}),             // ← only for shutdown
+    }
+}
+```
+
+**`Add()`** — acquires the mutex, deduplicates, adds to slice, signals the condition:
+
+```go
+// queue.go lines 227–251
+func (q *Typed[T]) Add(item T) {
+    q.cond.L.Lock()
+    defer q.cond.L.Unlock()
+    if q.shuttingDown { return }
+    if q.dirty.Has(item) { return }    // deduplication!
+
+    q.dirty.Insert(item)
+    if q.processing.Has(item) { return }
+
+    q.queue.Push(item)
+    q.cond.Signal()                    // wake up one waiting Get()
+}
+```
+
+**`Get()`** — blocks on the condition variable until an item is available:
+
+```go
+// queue.go lines 265–284
+func (q *Typed[T]) Get() (item T, shutdown bool) {
+    q.cond.L.Lock()
+    defer q.cond.L.Unlock()
+    for q.queue.Len() == 0 && !q.shuttingDown {
+        q.cond.Wait()                  // blocks here until Signal()
+    }
+    if q.queue.Len() == 0 {
+        return *new(T), true           // shutting down
+    }
+    item = q.queue.Pop()
+    q.processing.Insert(item)
+    q.dirty.Delete(item)
+    return item, false
+}
+```
+
+**`ShutDown()`** — closes `stopCh` and broadcasts to wake all waiters:
+
+```go
+// queue.go lines 307–319
+func (q *Typed[T]) ShutDown() {
+    defer q.wg.Wait()
+    q.stopOnce.Do(func() {
+        defer close(q.stopCh)          // channel close for shutdown
+    })
+    q.cond.L.Lock()
+    defer q.cond.L.Unlock()
+    q.shuttingDown = true
+    q.cond.Broadcast()                 // wake ALL waiting Get() calls
+}
+```
+
+### 18.4 Channel #4: The Delaying Queue Channels (`stopCh`, `waitingForAddCh`)
+
+The `delayingType` wraps the base queue and adds time-delayed re-enqueue using two channels:
+
+**Source**: `vendor/k8s.io/client-go/util/workqueue/delaying_queue.go` (lines 162–178)
+
+```go
+type delayingType[T comparable] struct {
+    TypedInterface[T]
+    clock           clock.Clock
+    stopCh          chan struct{}          // shutdown signal
+    stopOnce        sync.Once
+    heartbeat       clock.Ticker
+    waitingForAddCh chan *waitFor[T]       // buffered channel for delayed items
+}
+```
+
+**`AddAfter()`** — sends delayed items into the buffered channel:
+
+```go
+// delaying_queue.go lines 249–268
+func (q *delayingType[T]) AddAfter(item T, duration time.Duration) {
+    if duration <= 0 {
+        q.Add(item)               // immediate, no channel
+        return
+    }
+    select {
+    case <-q.stopCh:              // don't block if shutting down
+    case q.waitingForAddCh <- &waitFor[T]{data: item, readyAt: q.clock.Now().Add(duration)}:
+    }
+}
+```
+
+**`waitingLoop()` goroutine** — reads from `waitingForAddCh`, maintains a priority queue sorted by `readyAt`, and moves items to the base queue when ready. This is a classic `select` loop over **four channels**:
+
+```go
+// delaying_queue.go lines 320–350
+select {
+case <-q.stopCh:                           // shutdown
+    return
+case <-q.heartbeat.C():                    // periodic wake (10s max)
+    // continue loop, add ready items
+case <-nextReadyAt:                        // timer for next item's readyAt
+    // continue loop, add ready items
+case waitEntry := <-q.waitingForAddCh:     // new delayed item arrives
+    if waitEntry.readyAt.After(q.clock.Now()) {
+        insert(waitingForQueue, waitingEntryByData, waitEntry)
+    } else {
+        q.Add(waitEntry.data)              // already ready, add immediately
+    }
+}
+```
+
+### 18.5 Channel #5: The `stopCh` / `ctx.Done()` Shutdown Channels
+
+Every goroutine in the system uses either `stopCh <-chan struct{}` or `ctx.Done()` (which is also a `<-chan struct{}`) for coordinated shutdown.
+
+In `RunOperator`:
+```go
+// starter.go line 665
+<-ctx.Done()     // blocks the main goroutine until shutdown signal
+return nil
+```
+
+In `baseController.Run`:
+```go
+// base_controller.go lines 176–178
+<-ctx.Done()                     // wait for context to be cancelled
+c.syncContext.Queue().ShutDown() // shutdown the queue (closes stopCh, broadcasts cond)
+queueContextCancel()             // cancel the queue context → workers exit
+```
+
+In informer `Run`:
+```go
+// shared_informer.go lines 768–773
+wg.Start(func() {
+    select {
+    case <-ctx.Done():             // stopped externally
+    case <-s.controller.HasSyncedChecker().Done():
+        close(s.synced)            // initial list complete
+    }
+})
+```
+
+When the parent context is cancelled, all goroutines exit gracefully via this cascading pattern.
+
+### 18.6 Channel #6: The `synced` Channel
+
+Each `SharedIndexInformer` has a `synced` channel that is **closed once** the initial LIST is complete:
+
+```go
+synced chan struct{}    // closed when initial list is done
+```
+
+Controllers wait for this via `HasSynced()` checks before starting their worker loops. The `waitForNamedCacheSync` call in `baseController.Run` polls these until all informers report synced.
+
+### 18.7 Summary: Channel Map
+
+```
+kube-apiserver
+    │
+    │  HTTP/2 stream decoded into:
+    ▼
+┌─────────────────────────────────────────────────┐
+│  chan watch.Event  (ResultChan)                  │  Channel #1
+│  Producer: HTTP client goroutine                │
+│  Consumer: Reflector's handleWatch loop         │
+└──────────────────────┬──────────────────────────┘
+                       │ store.Update() triggers OnUpdate()
+                       ▼
+┌─────────────────────────────────────────────────┐
+│  processorListener (per handler)                │  Channel #2
+│                                                 │
+│  distribute() ──► addCh ──► pop() ──► nextCh ──► run()
+│                   (chan)    goroutine   (chan)    goroutine
+│                                                 │
+│  done (chan struct{}) — closed on exit          │
+└──────────────────────┬──────────────────────────┘
+                       │ handler.OnUpdate() calls enqueueKeys()
+                       ▼
+┌─────────────────────────────────────────────────┐
+│  Work Queue (sync.Cond, NOT a channel)          │  "Channel" #3
+│                                                 │
+│  Add(): mutex.Lock → push → cond.Signal()       │
+│  Get(): mutex.Lock → cond.Wait() → pop          │
+│                                                 │
+│  stopCh (chan struct{}) — for shutdown only      │
+└──────────────────────┬──────────────────────────┘
+                       │ Get() returns "key"
+                       ▼
+┌─────────────────────────────────────────────────┐
+│  Delaying Queue (for AddRateLimited/AddAfter)   │  Channel #4
+│                                                 │
+│  waitingForAddCh (buffered chan *waitFor)        │
+│  stopCh (chan struct{})                          │
+│  heartbeat.C() (chan time.Time)                  │
+│  nextReadyAt (chan time.Time — timer)            │
+│                                                 │
+│  waitingLoop goroutine: select on all 4 chans   │
+└─────────────────────────────────────────────────┘
+
+┌─────────────────────────────────────────────────┐
+│  ctx.Done() / stopCh  (chan struct{})            │  Channel #5
+│                                                 │
+│  Every goroutine watches this for shutdown.     │
+│  Closed when context is cancelled.              │
+│  Cascades: main ctx → controllers → workers     │
+└─────────────────────────────────────────────────┘
+
+┌─────────────────────────────────────────────────┐
+│  synced (chan struct{})                          │  Channel #6
+│                                                 │
+│  Closed once initial LIST completes.            │
+│  Controllers block on HasSynced() before        │
+│  starting worker goroutines.                    │
+└─────────────────────────────────────────────────┘
+```
+
+### 18.8 Why `sync.Cond` Instead of a Channel for the Work Queue
+
+The work queue (the most performance-critical component) deliberately uses `sync.Cond` instead of a Go channel because:
+
+1. **Deduplication** — A channel can't deduplicate. With `sync.Cond` + a `dirty` set, adding `"key"` when it's already queued is a no-op (just a map lookup). A channel would require a separate deduplication layer.
+
+2. **No fixed buffer size** — Go channels require a fixed capacity at creation. The work queue uses a growable slice, avoiding both the memory waste of a large buffer and the blocking risk of a small one.
+
+3. **Broadcast shutdown** — `cond.Broadcast()` wakes all waiting goroutines simultaneously. With channels, you'd need to close the channel (one-shot) or maintain per-worker channels.
+
+Go channels are used everywhere else because they're perfect for the other patterns: streaming events (`ResultChan`), producer-consumer pipelines (`addCh`/`nextCh`), and one-shot signals (`stopCh`/`done`/`synced`).
+
+---
+
+## 19. How Controllers Communicate With Each Other
+
+Controllers do **NOT** communicate via Go channels. They use three distinct patterns, all of which avoid direct goroutine-to-goroutine coupling.
+
+### 19.1 Pattern 1: Via the API Server (The Primary Pattern)
+
+One controller writes a Kubernetes resource, and another controller's informer detects the change. The API server (backed by etcd) acts as the shared message bus.
+
+**Concrete example — TargetConfigController → RevisionController:**
+
+The `TargetConfigController` writes the `etcd-pod` ConfigMap to the API server:
+
+**Source**: `pkg/operator/targetconfigcontroller/targetconfigcontroller.go` (line 224)
+
+```go
+return resourceapply.ApplyConfigMap(ctx, client, recorder, podConfigMap)
+```
+
+The `RevisionController` has an informer watching all ConfigMaps in `openshift-etcd`. When the `etcd-pod` ConfigMap changes, the informer fires → enqueues `"key"` → sync runs → `isLatestRevisionCurrent()` detects the content difference → creates revision N+1.
+
+These two controllers never know about each other — they're completely decoupled:
+
+```
+TargetConfigController                    RevisionController
+        │                                        │
+        │  ApplyConfigMap("etcd-pod")             │
+        ▼                                        │
+   ┌──────────┐                                  │
+   │  API      │  watch.Modified event           │
+   │  Server   │ ─────────────────────────────► informer
+   │  (etcd)   │                                  │
+   └──────────┘                                  ▼
+                                            sync() → new revision
+```
+
+More examples:
+- **CertSignerController** writes `etcd-all-certs` Secret → **RevisionController** detects cert change → new revision
+- **RevisionController** creates `etcd-pod-8` ConfigMap → **InstallerController** informer sees it → creates installer pod
+- **BootstrapTeardownController** sets `EtcdBootstrapMemberRemoved=True` condition → any controller reading operator status sees it
+
+### 19.2 Pattern 2: Via Shared In-Memory State (The Listener Pattern)
+
+A few controllers share data through a **direct in-memory interface** — the `EnvVarController`'s listener pattern. This is the **only** place where controllers directly notify each other within the same process.
+
+The `EnvVarController` maintains a map of etcd environment variables and a list of listeners:
+
+**Source**: `pkg/etcdenvvar/envvarcontroller.go` (lines 37–69)
+
+```go
+type EnvVar interface {
+    AddListener(listener Enqueueable)
+    GetEnvVars() map[string]string
+}
+
+type Enqueueable interface {
+    Enqueue()
+}
+```
+
+Three controllers register themselves as listeners during construction:
+
+```go
+// targetconfigcontroller.go line 80
+envVarGetter.AddListener(c)
+
+// scriptcontroller.go line 57
+envVarGetter.AddListener(c)
+
+// external_etcd_support_controller.go line 98
+envVarGetter.AddListener(c)
+```
+
+When the `EnvVarController` detects that environment variables have changed, it directly calls `Enqueue()` on each listener:
+
+**Source**: `pkg/etcdenvvar/envvarcontroller.go` (lines 192–212)
+
+```go
+func() {
+    c.envVarMapLock.Lock()
+    defer c.envVarMapLock.Unlock()
+    if !reflect.DeepEqual(c.envVarMap, currEnvVarMap) {
+        c.envVarMap = currEnvVarMap
+        updated = true
+    }
+}()
+
+if !updated { return nil }
+
+for _, listener := range c.listeners {
+    listener.Enqueue()     // directly calls into the listener's queue
+}
+```
+
+Each listener's `Enqueue()` adds `"key"` to **that controller's own work queue**:
+
+**Source**: `pkg/operator/targetconfigcontroller/targetconfigcontroller.go` (lines 77–79)
+
+```go
+c.enqueueFn = func() {
+    syncCtx.Queue().Add(syncCtx.QueueKey())
+}
+```
+
+Even this "direct" pattern doesn't use Go channels between controllers — it's a function call that adds an item to the target controller's `sync.Cond`-based work queue.
+
+```
+EnvVarController.sync()
+  │
+  │  detects env vars changed
+  │
+  ├─ listener.Enqueue()  ──► TargetConfigController's queue.Add("key")
+  ├─ listener.Enqueue()  ──► ScriptController's queue.Add("key")
+  └─ listener.Enqueue()  ──► ExternalEtcdController's queue.Add("key")
+```
+
+### 19.3 Pattern 3: Via Operator Status Conditions (Structured State on the CR)
+
+Controllers communicate high-level state by setting conditions on the shared `Etcd` operator CR. This is a specialized form of Pattern 1 using structured condition fields.
+
+**Source**: `pkg/operator/bootstrapteardown/bootstrap_teardown_controller.go` (lines 165–173)
+
+```go
+func setSuccessfulBoostrapRemovalStatus(ctx context.Context, client v1helpers.StaticPodOperatorClient) error {
+    _, _, updateErr := v1helpers.UpdateStatus(ctx, client, v1helpers.UpdateConditionFn(operatorv1.OperatorCondition{
+        Type:    "EtcdBootstrapMemberRemoved",
+        Status:  operatorv1.ConditionTrue,
+        Reason:  "BootstrapMemberRemoved",
+        Message: "etcd bootstrap member is removed",
+    }))
+    return updateErr
+}
+```
+
+Other controllers and external processes read these conditions:
+
+```go
+// waitforceo.go lines 65–71
+func done(etcd *operatorv1.Etcd) (bool, error) {
+    if operatorv1helpers.IsOperatorConditionTrue(etcd.Status.Conditions, "EtcdRunningInCluster") {
+        return true, nil
+    }
+    return false, nil
+}
+```
+
+### 19.4 Why No Go Channels Between Controllers
+
+This is a deliberate architectural choice:
+
+1. **Crash resilience** — If the operator process restarts, Go channels are lost. API server resources survive. Informers re-LIST and every controller rebuilds state.
+2. **Debuggability** — You can `oc get configmap etcd-pod -n openshift-etcd -o yaml` to see exactly what one controller wrote. Go channels are invisible.
+3. **Decoupling** — Controllers don't need to run in the same process. The `wait-for-ceo` binary (a separate process during bootstrap) reads the same conditions.
+4. **Idempotent convergence** — Each sync function reads current state and computes desired state. It doesn't matter how or when it was triggered.
+
+### 19.5 Summary
+
+| Pattern | Mechanism | Used for |
+|---------|-----------|----------|
+| **API Server** | Write resource → informer detects | ConfigMap/Secret changes, revision creation, installer pod creation |
+| **Listener/Enqueue** | Direct function call to another controller's `queue.Add()` | EnvVarController → TargetConfigController, ScriptController, ExternalEtcdController |
+| **Operator Conditions** | Set condition on Etcd CR → informer detects | Bootstrap status, degraded states, controller health |
+
+Go channels are used **within** each controller (informer → work queue pipeline), but **never between** controllers.
+
+---
+
+## 20. Goroutine Topology — What's Inside vs Outside Each Controller
+
+Each controller goroutine does NOT contain its own informers. Informers are shared, independent goroutines started **before** any controller launches.
+
+### 20.1 Informers Are Started First, Controllers Second
+
+**Source**: `pkg/operator/starter.go` (lines 638–663)
+
+```go
+// Informers start FIRST — they are their own goroutines
+go controlPlaneNodeInformer.Run(ctx.Done())
+go etcdNamespaceInformer.Run(ctx.Done())
+kubeInformersForNamespaces.Start(ctx.Done())   // starts all namespace-scoped informers
+configInformers.Start(ctx.Done())
+
+// Controllers start AFTER — they are separate goroutines
+go targetConfigReconciler.Run(ctx, 1)
+go etcdCertSignerController.Run(ctx, 1)
+go staticPodControllers.Start(ctx)
+```
+
+A single ConfigMap informer for `openshift-etcd` is a shared object used by many controllers. The `SharedInformerFactory` guarantees only one informer exists per resource type per namespace.
+
+### 20.2 The Work Queue Bridges Two Independent Goroutine Trees
+
+The work queue is a **passive data structure** (Go slice + mutex + `sync.Cond`), not a goroutine. It sits at the boundary between two independent goroutine trees:
+
+**Writers** (informer side):
+- The `processorListener.run()` goroutine calls `handler.OnUpdate()` → `enqueueKeys()` → `queue.Add("key")`
+- This goroutine belongs to the **informer**, not to the controller
+
+**Readers** (controller side):
+- The worker goroutine calls `queue.Get()` → blocks on `cond.Wait()` → wakes when `Add()` calls `cond.Signal()`
+- This goroutine belongs to the **controller**
+
+### 20.3 Complete Goroutine Topology
+
+```
+              SHARED INFORMER GOROUTINES          CONTROLLER GOROUTINES
+              (started before controllers)        (started after informers)
+
+              ┌─────────────────────┐
+              │ Reflector goroutine │    (1 per informer)
+              │ LIST + WATCH loop   │
+              └─────────┬───────────┘
+                        │
+              ┌─────────▼───────────┐
+              │ processLoop         │    (1 per informer — internal)
+              │ pops DeltaFIFO      │
+              │ calls OnUpdate()    │
+              │ → distribute()      │
+              └─────────┬───────────┘
+                        │
+          ┌─────────────┼──────────────────┐
+          │             │                  │
+  ┌───────▼──────┐ ┌───▼───────────┐ ┌────▼──────────┐
+  │ pop()        │ │ pop()         │ │ pop()          │  (1 per handler)
+  │ goroutine    │ │ goroutine     │ │ goroutine      │
+  │ addCh→nextCh │ │ addCh→nextCh  │ │ addCh→nextCh   │
+  └──────┬───────┘ └───────┬───────┘ └────────┬───────┘
+  ┌──────▼───────┐ ┌───────▼───────┐ ┌────────▼───────┐
+  │ run()        │ │ run()         │ │ run()           │  (1 per handler)
+  │ goroutine    │ │ goroutine     │ │ goroutine       │
+  │ → queue.Add()│ │ → queue.Add() │ │ → queue.Add()   │
+  └──────┬───────┘ └───────┬───────┘ └────────┬───────┘
+         │                 │                   │
+         │ enqueue "key"   │ enqueue "key"     │ enqueue "key"
+         │                 │                   │
+  ┌──────▼──────┐  ┌───────▼──────┐  ┌────────▼───────┐
+  │ Work Queue  │  │ Work Queue   │  │ Work Queue     │  (data structure, NOT goroutine)
+  │ (sync.Cond) │  │ (sync.Cond)  │  │ (sync.Cond)    │
+  │ Revision    │  │ Installer    │  │ TargetConfig   │
+  │ Controller  │  │ Controller   │  │ Controller     │
+  └──────┬──────┘  └──────┬───────┘  └────────┬───────┘
+         │                │                    │
+  ┌──────▼──────┐  ┌──────▼───────┐  ┌────────▼───────┐
+  │ Worker      │  │ Worker       │  │ Worker         │  (goroutine — started by Run())
+  │ goroutine   │  │ goroutine    │  │ goroutine      │
+  │ queue.Get() │  │ queue.Get()  │  │ queue.Get()    │
+  │ → sync()    │  │ → sync()    │  │ → sync()       │
+  └─────────────┘  └──────────────┘  └────────────────┘
+  ┌─────────────┐  ┌──────────────┐  ┌────────────────┐
+  │ Resync timer│  │ Resync timer │  │ Resync timer   │  (goroutine — started by Run())
+  │ goroutine   │  │ goroutine    │  │ goroutine      │
+  │ Add() 1min  │  │ Add() 1min   │  │ Add() 1min     │
+  └─────────────┘  └──────────────┘  └────────────────┘
+```
+
+### 20.4 Ownership Summary
+
+| Component | Type | Owned by | Started by |
+|-----------|------|----------|------------|
+| Reflector | goroutine | SharedIndexInformer | `kubeInformersForNamespaces.Start()` |
+| processorListener.pop() | goroutine | SharedIndexInformer | `sharedProcessor.run()`, one per handler |
+| processorListener.run() | goroutine | SharedIndexInformer | `sharedProcessor.run()`, calls into controller's queue |
+| Work Queue | data structure | Controller | created in `ToController()`, accessed from both sides |
+| Worker | goroutine | Controller | `baseController.Run()` |
+| Resync timer | goroutine | Controller | `baseController.Run()` |
+
+### 20.5 The Queue as Cross-Goroutine Bridge
+
+The work queue is thread-safe via `sync.Cond` / mutex:
+
+```go
+// Runs inside processorListener.run() — an INFORMER goroutine:
+// The event handler registered during ToController():
+c.enqueueKeys(queueKeysFunc(runtimeObj)...)   // calls queue.Add("key")
+
+// Runs inside baseController.runWorker() — a CONTROLLER goroutine:
+key, quit := c.syncContext.Queue().Get()       // blocks until Add() signals
+c.reconcile(queueCtx, syncCtx)                // calls sync()
+```
+
+### 20.6 Queue Concurrency — Multiple Writers, One Reader
+
+For a single controller's queue, multiple goroutines contend:
+
+```
+RevisionController's queue
+       ▲               ▲               ▲               │
+       │               │               │               │
+  ConfigMap         Secrets         Resync           Worker
+  informer's        informer's      timer            goroutine
+  listener.run()    listener.run()  goroutine        queue.Get()
+       │               │               │               │
+  queue.Add("key") queue.Add("key") queue.Add("key")  queue.Get()
+```
+
+The mutex ensures only one goroutine touches the queue internals at a time. `Add()` acquires the mutex, checks the `dirty` set for deduplication, pushes to the slice, and calls `cond.Signal()`. `Get()` acquires the mutex, calls `cond.Wait()` (which releases the mutex and blocks), then pops when signaled.
+
+The critical section is tiny (map lookups + slice push/pop = microseconds). The actual work (`sync()`) runs **outside** the lock.
+
+---
+
+## 21. The Reconciliation Logic
+
+The reconciliation logic is the core decision-making that happens every time the worker goroutine processes an item from the queue.
+
+### 21.1 The processNextWorkItem Wrapper
+
+This outermost layer manages queue interaction and error handling:
+
+**Source**: `vendor/github.com/openshift/library-go/pkg/controller/factory/base_controller.go` (lines 256–287)
+
+```go
+func (c *baseController) processNextWorkItem(queueCtx context.Context) {
+    key, quit := c.syncContext.Queue().Get()   // blocks until "key" available
+    if quit { return }
+    defer c.syncContext.Queue().Done(key)
+
+    if err := c.reconcile(queueCtx, syncCtx); err != nil {
+        c.syncContext.Queue().AddRateLimited(key)   // re-enqueue with backoff
+        return
+    }
+    c.syncContext.Queue().Forget(key)               // reset backoff on success
+}
+```
+
+The flow:
+
+```
+processNextWorkItem()
+│
+├─ queue.Get()                         ← blocks until "key" is available
+│
+├─ reconcile()
+│   │
+│   ├─ sync() returns nil              → SUCCESS path
+│   │   ├─ reportDegraded(nil)         → clears "XxxDegraded" condition
+│   │   └─ queue.Forget("key")        → resets backoff counter
+│   │
+│   └─ sync() returns error            → FAILURE path
+│       ├─ reportDegraded(err)         → sets "XxxDegraded=True" with error
+│       └─ queue.AddRateLimited("key") → retry with exponential backoff
+│
+└─ queue.Done("key")                   ← always called (defer)
+```
+
+### 21.2 The reconcile Wrapper — Degraded Status Handling
+
+**Source**: `vendor/github.com/openshift/library-go/pkg/controller/factory/base_controller.go` (lines 208–254)
+
+```go
+func (c *baseController) reconcile(ctx context.Context, syncCtx SyncContext) error {
+    err := c.sync(ctx, syncCtx)
+    degradedErr := c.reportDegraded(ctx, err)
+    return degradedErr
+}
+
+func (c *baseController) reportDegraded(ctx context.Context, reportedError error) error {
+    if reportedError != nil {
+        // Set "RevisionControllerDegraded=True" with error message
+        condition := applyoperatorv1.OperatorCondition().
+            WithType(c.name + "Degraded").
+            WithStatus(operatorv1.ConditionTrue).
+            WithReason("SyncError").
+            WithMessage(reportedError.Error())
+        c.syncDegradedClient.ApplyOperatorStatus(ctx, ...)
+        return reportedError
+    }
+    // Clear "RevisionControllerDegraded=False"
+    condition := applyoperatorv1.OperatorCondition().
+        WithType(c.name + "Degraded").
+        WithStatus(operatorv1.ConditionFalse).
+        WithReason("AsExpected")
+    c.syncDegradedClient.ApplyOperatorStatus(ctx, ...)
+    return nil
+}
+```
+
+### 21.3 The RevisionController's sync() — Observe → Decide → Act
+
+The actual reconciliation follows a classic **observe → decide → act** pattern:
+
+**Source**: `vendor/github.com/openshift/library-go/pkg/operator/revisioncontroller/revision_controller.go` (lines 385–425)
+
+```go
+func (c RevisionController) sync(ctx context.Context, syncCtx factory.SyncContext) error {
+    // ─── STEP 1: OBSERVE current state ───
+    operatorSpec, operatorStatus, _, err := c.operatorClient.GetOperatorState()
+    if err != nil { return err }
+
+    if !management.IsOperatorManaged(operatorSpec.ManagementState) {
+        return nil    // operator is Unmanaged, do nothing
+    }
+
+    // ─── STEP 2: RECONCILE observed revision vs status ───
+    latestObservedRevision, err := c.getLatestAvailableRevision(ctx)
+    if err != nil { return err }
+    if latestObservedRevision != 0 && operatorStatus.LatestAvailableRevision != latestObservedRevision {
+        status := applyoperatorv1.OperatorStatus().
+            WithLatestAvailableRevision(latestObservedRevision)
+        c.operatorClient.ApplyOperatorStatus(ctx, c.controllerInstanceName, status)
+        return nil    // "we will be called again because the update will self-feed the informer"
+    }
+
+    // ─── STEP 3: CHECK PRECONDITION (quorum safety) ───
+    if shouldCreate, err := c.revisionPrecondition(ctx); err != nil || !shouldCreate {
+        return err    // etcd cluster not fault-tolerant, skip
+    }
+
+    // ─── STEP 4: ACT — create new revision if content changed ───
+    return c.createRevisionIfNeeded(ctx, syncCtx.Recorder(), operatorStatus.LatestAvailableRevision)
+}
+```
+
+### 21.4 The Decision Logic — createRevisionIfNeeded
+
+**Source**: `revision_controller.go` (lines 110–150)
+
+```go
+func (c RevisionController) createRevisionIfNeeded(ctx context.Context, recorder events.Recorder,
+    currentLastAvailableRevision int32) error {
+
+    // ─── COMPARE: current content vs revision snapshot ───
+    isLatestRevisionCurrent, requiredIsNotFound, reason := c.isLatestRevisionCurrent(ctx, currentLastAvailableRevision)
+
+    if isLatestRevisionCurrent {
+        return nil          // nothing changed
+    }
+
+    nextRevision := currentLastAvailableRevision + 1
+
+    if requiredIsNotFound {
+        return fmt.Errorf("%v", reason)    // required resource missing
+    }
+
+    // ─── CREATE the new revision ───
+    recorder.Eventf("StartingNewRevision", "new revision %d triggered by %q", nextRevision, reason)
+    createdNewRevision, err := c.createNewRevision(ctx, recorder, nextRevision, reason)
+    if err != nil { return err }
+    if !createdNewRevision { return nil }
+
+    // ─── UPDATE STATUS ───
+    recorder.Eventf("RevisionTriggered", "new revision %d triggered by %q", nextRevision, reason)
+    status := applyoperatorv1.OperatorStatus().WithLatestAvailableRevision(nextRevision)
+    return c.operatorClient.ApplyOperatorStatus(ctx, c.controllerInstanceName, status)
+}
+```
+
+### 21.5 The Content Comparison — isLatestRevisionCurrent
+
+For each tracked resource, it compares the **live** version against the **revision snapshot**:
+
+**Source**: `revision_controller.go` (lines 158–237)
+
+```
+For each ConfigMap in [etcd-pod, etcd-endpoints, etcd-all-bundles]:
+    live     = ConfigMaps("openshift-etcd").Get("etcd-pod")
+    snapshot = ConfigMaps("openshift-etcd").Get("etcd-pod-7")
+
+    if !equality.Semantic.DeepEqual(live.Data, snapshot.Data):
+        configChanges += "required configmap/etcd-pod has changed"
+
+For each Secret in [etcd-all-certs]:
+    live     = Secrets("openshift-etcd").Get("etcd-all-certs")
+    snapshot = Secrets("openshift-etcd").Get("etcd-all-certs-7")
+
+    if !equality.Semantic.DeepEqual(live.Data, snapshot.Data):
+        secretChanges += "required secret/etcd-all-certs has changed"
+
+If no changes → return (true, false, "")      → NO new revision needed
+If changes    → return (false, false, reason)  → CREATE new revision
+```
+
+### 21.6 The Revision Creation — createNewRevision
+
+When a new revision IS needed, it performs four steps:
+
+**Source**: `revision_controller.go` (lines 240–350)
+
+```
+Step 1: Create revision-status-(N+1) ConfigMap
+        (with annotation "revision-ready": "false")
+
+Step 2: Copy each tracked resource with revision suffix:
+        etcd-pod         → etcd-pod-(N+1)
+        etcd-endpoints   → etcd-endpoints-(N+1)
+        etcd-all-bundles → etcd-all-bundles-(N+1)
+        etcd-all-certs   → etcd-all-certs-(N+1)
+
+Step 3: Run revisionReadinessCheck (quorum safety gate)
+        If not ready → return false (will retry next sync)
+
+Step 4: Mark revision-status-(N+1) with "revision-ready": "true"
+        Update LatestAvailableRevision = N+1 on operator status
+```
+
+The `revision-status` ConfigMap with `"revision-ready": "true"` is what the InstallerController looks for to know it can start deploying.
+
+### 21.7 The getLatestAvailableRevision Function
+
+This function scans all `revision-status-*` ConfigMaps to find the highest ready revision:
+
+**Source**: `revision_controller.go` (lines 355–383)
+
+```go
+func (c RevisionController) getLatestAvailableRevision(ctx context.Context) (int32, error) {
+    configMaps, err := c.configMapGetter.ConfigMaps(c.targetNamespace).List(ctx, metav1.ListOptions{})
+    var latestRevision int32
+    for _, configMap := range configMaps.Items {
+        if !strings.HasPrefix(configMap.Name, "revision-status-") {
+            continue
+        }
+        if configMap.Annotations["operator.openshift.io/revision-ready"] != "true" {
+            continue    // skip non-ready revisions
+        }
+        if revisionNumber > latestRevision {
+            latestRevision = revisionNumber
+        }
+    }
+    return latestRevision, nil
+}
+```
+
+### 21.8 Complete Reconciliation Flow
+
+```
+queue.Get() returns "key"
+     │
+     ▼
+processNextWorkItem()
+     │
+     ▼
+reconcile()
+     │
+     ▼
+sync()
+     │
+     ├─ 1. OBSERVE: GetOperatorState()
+     │      Read LatestAvailableRevision from Etcd CR status
+     │
+     ├─ 2. RECONCILE STATUS: getLatestAvailableRevision()
+     │      Scan all revision-status-N ConfigMaps
+     │      If status is stale → update it → return (self-feeds informer)
+     │
+     ├─ 3. PRECONDITION: revisionPrecondition()
+     │      = quorumChecker.IsSafeToUpdateRevision()
+     │      If etcd can't tolerate member loss → return nil (skip)
+     │
+     ├─ 4. COMPARE: isLatestRevisionCurrent()
+     │      For each of [etcd-pod, etcd-endpoints, etcd-all-bundles, etcd-all-certs]:
+     │          Compare live.Data vs snapshot-N.Data using DeepEqual
+     │      If all match → return nil (nothing to do)
+     │
+     ├─ 5. CREATE: createNewRevision()
+     │      Create revision-status-(N+1) ConfigMap
+     │      Copy etcd-pod → etcd-pod-(N+1)
+     │      Copy etcd-endpoints → etcd-endpoints-(N+1)
+     │      Copy etcd-all-bundles → etcd-all-bundles-(N+1)
+     │      Copy etcd-all-certs → etcd-all-certs-(N+1)
+     │      Run readiness check
+     │      Mark revision-status-(N+1) as ready
+     │
+     └─ 6. UPDATE STATUS: ApplyOperatorStatus()
+            Set LatestAvailableRevision = N+1
+            (This triggers InstallerController via informer)
+     │
+     ▼
+reconcile() handles result:
+     │
+     ├─ nil  → queue.Forget("key"), clear Degraded condition
+     └─ error → queue.AddRateLimited("key"), set Degraded condition
+     │
+     ▼
+queue.Done("key") → back to queue.Get()
+```
+
+### 21.9 Key Properties of the Reconciliation Pattern
+
+1. **Level-triggered, not edge-triggered** — The sync function reads **current state** every time, not "what changed." Even if triggered by a ConfigMap change, it re-reads everything from scratch. This makes it idempotent — calling sync twice produces the same result.
+
+2. **No-op on convergence** — If nothing has changed (step 4 finds all content matches), sync returns nil immediately. The 1-minute resync fires sync regularly, but most runs are no-ops completing in microseconds.
+
+3. **Self-feeding** — When the RevisionController updates `LatestAvailableRevision` in step 6, the operator CR informer detects this, fires `queue.Add("key")`, and triggers another sync. The code comment says: *"we will be called again because the update will self-feed the informer."*
+
+4. **Error → automatic retry** — Any step returning an error causes `AddRateLimited`, which re-enqueues with exponential backoff (starts at ~5ms, doubles each retry, capped at ~16s). The controller doesn't need explicit retry logic.
+
+5. **Precondition gate** — Step 3 (`revisionPrecondition`) is the CEO's quorum safety check. Even if content has changed, the RevisionController won't create a new revision unless etcd can safely lose one member. It returns nil (not an error), so it doesn't go degraded — it silently skips and waits for the next trigger.
+
+6. **Convergence guarantee** — The combination of informer-driven events (immediate reaction) + periodic resync (1-minute safety net) + idempotent sync (always compares current state) means the system converges to desired state regardless of missed events, restarts, or transient errors.
+
+---
+
+## 22. Reconciliation — Upstream Kubernetes vs OpenShift
+
+Reconciliation is **NOT** specific to OpenShift. It is the foundational pattern of upstream Kubernetes itself. Every built-in K8s controller uses the exact same reconcile loop.
+
+### 22.1 Reconciliation in Upstream Kubernetes
+
+Every built-in Kubernetes controller follows the same observe → decide → act pattern:
+
+| Upstream Controller | What it reconciles |
+|---|---|
+| **Deployment controller** | Observes Deployment spec → creates/updates ReplicaSets to match desired replica count |
+| **ReplicaSet controller** | Observes ReplicaSet spec → creates/deletes Pods to match desired replica count |
+| **Node controller** | Observes Node heartbeats → marks nodes NotReady, evicts pods |
+| **Service controller** | Observes Service spec → creates/updates cloud load balancers |
+| **Endpoint controller** | Observes Pods + Services → computes Endpoints |
+
+They all use:
+- `client-go` informers (LIST+WATCH) — same Layers 1–3 from Section 15
+- `workqueue` with `sync.Cond` — same queue traced in Section 18
+- A `syncHandler` function — same observe → decide → act pattern
+- `AddRateLimited` on error — same retry with backoff
+
+The upstream Deployment controller's reconcile loop (in `k8s.io/kubernetes/pkg/controller/deployment`) is structurally identical to what library-go's `baseController.processNextWorkItem` does:
+
+```go
+// Upstream K8s pattern — same as library-go
+func (dc *DeploymentController) processNextWorkItem() bool {
+    key, quit := dc.queue.Get()
+    if quit { return false }
+    defer dc.queue.Done(key)
+
+    err := dc.syncHandler(key.(string))    // the reconcile
+    if err != nil {
+        dc.queue.AddRateLimited(key)       // retry with backoff
+        return true
+    }
+    dc.queue.Forget(key)                   // reset backoff
+    return true
+}
+```
+
+The pattern was invented by upstream Kubernetes, not OpenShift.
+
+### 22.2 What OpenShift Adds ON TOP of Upstream Reconciliation
+
+The reconciliation pattern is the same everywhere. What differs is **what gets reconciled** and **what actions the controller takes**:
+
+| Aspect | Upstream K8s | OpenShift library-go |
+|--------|-------------|---------------------|
+| **Reconcile pattern** | observe → decide → act → retry | Same |
+| **Informers** | `client-go` SharedIndexInformer | Same |
+| **Work queue** | `client-go/util/workqueue` | Same |
+| **What gets reconciled** | Deployments, Pods, Services, etc. | Static pod manifests, revisions, TLS certs |
+| **What actions are taken** | Create/update Pods via API | Write files to node disk, manage etcd members |
+| **Degraded status reporting** | Not built-in | `reportDegraded()` standardized in factory |
+| **Factory builder** | Not built-in | `factory.New().WithInformers().WithSync().ToController()` |
+| **Revision/installer pipeline** | Doesn't exist | OpenShift-specific — immutable snapshots + installer pods |
+| **Quorum preconditions** | Doesn't exist | OpenShift-specific — `IsSafeToUpdateRevision()` |
+
+### 22.3 The Three Layers of Reconciliation
+
+```
+┌─────────────────────────────────────────────────────────────┐
+│  Layer 3: DOMAIN-SPECIFIC LOGIC (OpenShift-specific)        │
+│                                                             │
+│  RevisionController: isLatestRevisionCurrent, createRevision│
+│  InstallerController: nodeToStartRevisionWith, installer pod│
+│  BootstrapTeardownController: quorum check, member removal  │
+│  DefragController: etcd defrag scheduling                   │
+│                                                             │
+│  This is what makes CEO different from other operators.     │
+│  The "what do we reconcile" layer.                          │
+├─────────────────────────────────────────────────────────────┤
+│  Layer 2: CONTROLLER FRAMEWORK (OpenShift library-go)       │
+│                                                             │
+│  factory.New().WithInformers().WithSync().ToController()    │
+│  baseController.Run(), processNextWorkItem(), reconcile()   │
+│  reportDegraded(), health checking, ResyncEvery()           │
+│                                                             │
+│  Convenience wrapper. Reduces boilerplate. But the          │
+│  pattern underneath is identical to upstream.                │
+├─────────────────────────────────────────────────────────────┤
+│  Layer 1: KUBERNETES PRIMITIVES (upstream client-go)        │
+│                                                             │
+│  SharedIndexInformer, Reflector, LIST+WATCH                 │
+│  workqueue.RateLimitingQueue (sync.Cond + dirty set)        │
+│  ResourceEventHandler (AddFunc, UpdateFunc, DeleteFunc)     │
+│                                                             │
+│  100% upstream. Same code used by kube-controller-manager,  │
+│  every CRD operator, and every K8s controller ever written. │
+└─────────────────────────────────────────────────────────────┘
+```
+
+### 22.4 What Upstream K8s Automates vs What It Doesn't
+
+Upstream Kubernetes does **not** do "manual reconciliation" for application workloads — it's fully automated:
+
+- `kubectl scale deployment nginx --replicas=5` → the **Deployment controller** (automated reconcile loop) detects the change via its informer, compares current vs desired replica count, and creates new Pods. No human intervention.
+- A node goes down → the **Node controller** (automated reconcile loop) marks it NotReady → the **Pod eviction controller** reschedules pods. Fully automated.
+- You create an Ingress → the **Ingress controller** (automated reconcile loop) creates the actual load balancer rules.
+
+What upstream Kubernetes does **NOT** automate is **control plane lifecycle management**. In vanilla K8s:
+
+- Updating etcd → SSH into each node and restart manually
+- Rotating etcd TLS certs → run `kubeadm certs renew` manually
+- Failed etcd member → manually remove and add a replacement
+- kube-apiserver config changes → manually edit the static pod manifest on each node
+
+| What gets reconciled | Upstream K8s | OpenShift |
+|---------------------|-------------|-----------|
+| Application workloads (Deployments, Pods) | ✅ Automated | ✅ Automated (same controllers) |
+| Control plane components (etcd, kube-apiserver) | ❌ Manual (kubeadm, scripts, SSH) | ✅ Automated (CEO, library-go) |
+
+### 22.5 The Core Insight
+
+OpenShift takes the **exact same reconciliation pattern** that upstream Kubernetes uses for application workloads and applies it **downward** to the control plane itself. The cluster-etcd-operator watches etcd the same way the Deployment controller watches Pods — observe current state, compare to desired state, act to converge, retry on failure.
+
+**The gap OpenShift fills = automating control plane lifecycle (etcd members, certs, static pods) that upstream K8s leaves to humans/external tools.**
+
+This is the single most important architectural difference between how OpenShift and vanilla Kubernetes manage their control planes. The reconciliation *pattern* is identical. The *domain* it's applied to is what makes OpenShift unique.
+
+---
+
+## 23. Managed Kubernetes (EKS/AKS/GKE) vs OpenShift
+
+Both solve the same problem — "who manages the control plane?" — but in fundamentally different ways.
+
+### 23.1 The Three Models
+
+| Model | Control Plane Managed By | Where It Runs | How It Updates | User Visibility |
+|-------|-------------------------|---------------|----------------|-----------------|
+| **Vanilla K8s** (kubeadm) | You (the human) | Your nodes | SSH + manual scripts | Full access |
+| **Managed K8s** (EKS/AKS/GKE) | Cloud provider's hidden platform | Provider's infrastructure | Provider pushes updates behind the scenes | **No access** — black box |
+| **OpenShift** (self-managed) | Operators running **inside** the cluster | Your nodes | CEO, CKO, etc. reconcile via standard K8s APIs | **Full access** — you can `oc get` everything |
+
+### 23.2 EKS/AKS/GKE — Control Plane Is Hidden
+
+In EKS, for example:
+
+```
+┌──────────────────────────────────────────┐
+│  AWS-Managed Infrastructure              │
+│  (you CANNOT see or access this)         │
+│                                          │
+│  ┌─────────┐  ┌──────────┐              │
+│  │  etcd    │  │ kube-api │  ← AWS runs  │
+│  │  cluster │  │ server   │    these for  │
+│  └─────────┘  └──────────┘    you        │
+│                                          │
+│  AWS updates these on their schedule.    │
+│  You have zero control or visibility.    │
+│  No SSH. No manifests. No etcd access.   │
+└──────────────────────────────────────────┘
+              │
+              │  API endpoint (the only thing you see)
+              ▼
+┌──────────────────────────────────────────┐
+│  Your Worker Nodes                       │
+│  (you CAN see and manage this)           │
+│                                          │
+│  ┌─────┐ ┌─────┐ ┌─────┐               │
+│  │ Pod │ │ Pod │ │ Pod │  ← your apps   │
+│  └─────┘ └─────┘ └─────┘               │
+└──────────────────────────────────────────┘
+```
+
+### 23.3 OpenShift — Control Plane Manages Itself
+
+```
+┌──────────────────────────────────────────────────────┐
+│  Your Control Plane Nodes (you CAN see everything)   │
+│                                                      │
+│  ┌─────────────────────────────────────┐             │
+│  │  cluster-etcd-operator (CEO)        │             │
+│  │  (a regular Pod in your cluster)    │             │
+│  │                                     │             │
+│  │  Watches: etcd pods, certs, config  │             │
+│  │  Acts: creates revisions, installs  │             │
+│  │        on nodes, rotates certs,     │             │
+│  │        scales members, defrags      │             │
+│  └──────────────┬──────────────────────┘             │
+│                 │ manages                             │
+│  ┌──────────────▼──────────────────────┐             │
+│  │  etcd static pods                   │             │
+│  │  (on master-0, master-1, master-2)  │             │
+│  │                                     │             │
+│  │  You can: oc get pods -n openshift-etcd           │
+│  │           oc logs etcd-master-0                   │
+│  │           oc get etcd cluster -o yaml             │
+│  │           etcdctl member list                     │
+│  └─────────────────────────────────────┘             │
+└──────────────────────────────────────────────────────┘
+```
+
+### 23.4 Key Differences
+
+| Aspect | Managed K8s (EKS/AKS) | OpenShift |
+|--------|----------------------|-----------|
+| **Who runs etcd** | Cloud provider | Your nodes, managed by CEO |
+| **etcd visibility** | None — black box | Full — `oc get`, `etcdctl`, logs |
+| **Cert rotation** | Provider handles silently | CEO's `EtcdCertSignerController` — every cert visible |
+| **etcd scaling** | Provider decides | CEO's scaling strategies (HA, DelayedHA, TwoNode) |
+| **Control plane updates** | Provider pushes on their schedule | You trigger via `oc adm upgrade`, operators reconcile |
+| **Failure recovery** | Provider's SRE team | Startup monitor + automatic rollback |
+| **Where it can run** | Only that provider's cloud | Anywhere — bare metal, VMware, AWS, Azure, GCP, edge |
+| **Cost model** | Per-cluster fee for management | You run the operators yourself |
+
+OpenShift's approach works **anywhere** — on-premises bare metal, disconnected air-gapped environments, edge locations, any cloud — because the management logic is embedded in the cluster, not dependent on a cloud provider's backend services.
+
+---
+
+## 24. What Is a Node in Kubernetes/OpenShift
+
+### 24.1 The Physical Layer
+
+A node starts as a machine (physical or virtual) with:
+
+- **CPU** — allocated cores
+- **Memory** — allocated RAM
+- **Disk** — local storage
+- **OS** — typically RHEL CoreOS (OpenShift) or Ubuntu/Amazon Linux (EKS)
+- **Networking** — an IP address, NIC, reachable by other nodes
+
+This is just a machine. It's not yet a Kubernetes node.
+
+### 24.2 What Makes a Machine a "Kubernetes Node"
+
+A machine becomes a node when the **kubelet** runs on it and registers with the API server:
+
+```
+┌──────────────────────────────────────────────────┐
+│  Node (e.g., master-0)                           │
+│                                                  │
+│  Hardware / VM Layer:                            │
+│  ┌────────────────────────────────────────────┐  │
+│  │  CPU: 4 cores                              │  │
+│  │  Memory: 16 GB                             │  │
+│  │  Disk: 120 GB                              │  │
+│  │  OS: RHEL CoreOS 4.x                       │  │
+│  │  Network: 10.0.1.5, eth0                   │  │
+│  └────────────────────────────────────────────┘  │
+│                                                  │
+│  Kubernetes Software Layer:                      │
+│  ┌────────────────────────────────────────────┐  │
+│  │  kubelet                                   │  │
+│  │  ├─ Registers node with API server         │  │
+│  │  ├─ Watches /etc/kubernetes/manifests/     │  │
+│  │  │   (inotify → starts static pods)        │  │
+│  │  ├─ Pulls container images                 │  │
+│  │  ├─ Runs pods via container runtime        │  │
+│  │  ├─ Reports node status (heartbeat)        │  │
+│  │  └─ Manages pod lifecycle                  │  │
+│  │                                            │  │
+│  │  container runtime (CRI-O in OpenShift)    │  │
+│  │  ├─ Actually runs containers (OCI)         │  │
+│  │  └─ Manages container images, storage      │  │
+│  │                                            │  │
+│  │  kube-proxy (or OVN-Kubernetes)            │  │
+│  │  ├─ Manages network rules (iptables/eBPF)  │  │
+│  │  └─ Routes Service traffic to pods         │  │
+│  └────────────────────────────────────────────┘  │
+│                                                  │
+│  Pods Running on This Node:                      │
+│  ┌────────┐ ┌────────┐ ┌────────┐               │
+│  │ etcd   │ │ kube-  │ │ your   │               │
+│  │ pod    │ │ api    │ │ app    │               │
+│  └────────┘ └────────┘ └────────┘               │
+└──────────────────────────────────────────────────┘
+```
+
+### 24.3 Two Types of Nodes in OpenShift
+
+| | Control Plane Node (master) | Worker Node |
+|---|---|---|
+| **Purpose** | Runs the Kubernetes control plane | Runs application workloads |
+| **What runs on it** | etcd, kube-apiserver, kube-scheduler, kube-controller-manager (as static pods) + kubelet | Your Deployments, DaemonSets, StatefulSets + kubelet |
+| **Managed by** | CEO, cluster-kube-apiserver-operator, etc. | Deployment controller, ReplicaSet controller |
+| **Count** | Typically 3 (for HA quorum) | As many as needed (0 to thousands) |
+| **Label** | `node-role.kubernetes.io/master` | `node-role.kubernetes.io/worker` |
+
+### 24.4 The Node Object in the API Server
+
+When the kubelet starts, it creates a `Node` resource:
+
+```yaml
+apiVersion: v1
+kind: Node
+metadata:
+  name: master-0
+  labels:
+    node-role.kubernetes.io/master: ""
+spec:
+  podCIDR: 10.128.0.0/24
+status:
+  capacity:
+    cpu: "4"
+    memory: 16384Mi
+    pods: "250"
+    ephemeral-storage: 120Gi
+  conditions:
+  - type: Ready
+    status: "True"          # kubelet heartbeat — "I'm alive"
+  - type: MemoryPressure
+    status: "False"
+  - type: DiskPressure
+    status: "False"
+  addresses:
+  - type: InternalIP
+    address: 10.0.1.5
+  nodeInfo:
+    containerRuntimeVersion: cri-o://1.28.0
+    kubeletVersion: v1.28.0
+    osImage: Red Hat Enterprise Linux CoreOS 414.xx
+```
+
+The kubelet sends a heartbeat (`Lease` object update) every 10 seconds. If the API server doesn't receive a heartbeat for 40 seconds, the Node controller marks the node `NotReady`.
+
+### 24.5 OpenShift Nodes vs Vanilla K8s Nodes
+
+| Aspect | Vanilla K8s Node | OpenShift Node |
+|--------|-----------------|----------------|
+| **OS** | Any Linux (Ubuntu, CentOS, etc.) | RHEL CoreOS (immutable, auto-updating) |
+| **Container runtime** | containerd (default) or CRI-O | CRI-O only |
+| **OS updates** | You manage (apt, yum, manual) | Machine Config Operator manages automatically |
+| **Static pod manifests** | Written by `kubeadm` once | Written by installer pods (managed by CEO, CKO) |
+| **Node provisioning** | You create VMs manually | Machine API / cluster-autoscaler provisions automatically |
+| **Network** | kube-proxy + your CNI choice | OVN-Kubernetes (default), managed by Cluster Network Operator |
+
+---
+
+## 25. Kubernetes Installation Process — From VM to Cluster
+
+### 25.1 Vanilla Kubernetes (kubeadm)
+
+#### Phase 1: Prepare the First VM
+
+Before anything Kubernetes, you have a bare VM with an OS. You install the prerequisites:
+
+```bash
+# Install container runtime
+apt-get install containerd
+
+# Install kubelet, kubeadm, kubectl
+apt-get install kubelet kubeadm kubectl
+
+# Enable kubelet (will crashloop until configured)
+systemctl enable kubelet
+```
+
+#### Phase 2: `kubeadm init` — Create the First Control Plane Node
+
+```bash
+kubeadm init --pod-network-cidr=10.244.0.0/16
+```
+
+What happens inside:
+
+```
+kubeadm init
+│
+├─ 1. GENERATE CERTIFICATES
+│     ├─ CA cert + key (root of trust)
+│     ├─ API server cert (signed by CA)
+│     ├─ API server → kubelet client cert
+│     ├─ API server → etcd client cert
+│     ├─ etcd server cert
+│     ├─ etcd peer cert
+│     ├─ Service account signing key
+│     └─ Front proxy certs
+│     All written to /etc/kubernetes/pki/
+│
+├─ 2. GENERATE KUBECONFIG FILES
+│     ├─ /etc/kubernetes/admin.conf
+│     ├─ /etc/kubernetes/kubelet.conf
+│     ├─ /etc/kubernetes/controller-manager.conf
+│     └─ /etc/kubernetes/scheduler.conf
+│
+├─ 3. WRITE STATIC POD MANIFESTS
+│     ├─ /etc/kubernetes/manifests/etcd.yaml
+│     ├─ /etc/kubernetes/manifests/kube-apiserver.yaml
+│     ├─ /etc/kubernetes/manifests/kube-controller-manager.yaml
+│     └─ /etc/kubernetes/manifests/kube-scheduler.yaml
+│
+├─ 4. START KUBELET
+│     kubelet scans /etc/kubernetes/manifests/
+│     Sees the 4 YAML files → pulls images → starts static pods
+│     etcd starts → API server starts → scheduler → controller-manager
+│
+├─ 5. WAIT FOR API SERVER TO BE READY
+│     kubeadm polls https://localhost:6443/healthz
+│
+├─ 6. BOOTSTRAP CLUSTER OBJECTS
+│     Creates via API: kube-system namespace, CoreDNS, kube-proxy,
+│     RBAC roles, kubeadm-config ConfigMap
+│
+├─ 7. GENERATE BOOTSTRAP TOKEN
+│     Token: abcdef.0123456789abcdef
+│     CA cert hash: sha256:xxxx...
+│
+└─ 8. PRINT JOIN COMMAND
+      "kubeadm join 10.0.1.5:6443 --token abcdef... --discovery-token-ca-cert-hash sha256:xxxx"
+```
+
+At this point: a single-node cluster with etcd, API server, scheduler, and controller-manager.
+
+#### Phase 3: Join Additional Control Plane Nodes
+
+```bash
+# On second VM:
+kubeadm join 10.0.1.5:6443 \
+  --token abcdef.0123456789abcdef \
+  --discovery-token-ca-cert-hash sha256:xxxx \
+  --control-plane \
+  --certificate-key yyyy
+```
+
+What happens:
+
+```
+kubeadm join (control plane)
+│
+├─ 1. TLS BOOTSTRAP
+│     Contacts API server, verifies CA cert hash,
+│     authenticates with bootstrap token,
+│     gets signed kubelet client certificate
+│
+├─ 2. DOWNLOAD CERTIFICATES
+│     Downloads shared CA certs from first node
+│
+├─ 3. WRITE STATIC POD MANIFESTS
+│     etcd.yaml (configured with ETCD_INITIAL_CLUSTER_STATE=existing)
+│     kube-apiserver.yaml, scheduler.yaml, controller-manager.yaml
+│
+├─ 4. START KUBELET → starts static pods
+│     etcd joins existing cluster as new member
+│     API server, scheduler, controller-manager start
+│
+└─ 5. REGISTER NODE with API server
+```
+
+Repeat for the third VM. Result: a 3-node HA control plane.
+
+#### Phase 4: Join Worker Nodes
+
+```bash
+# On worker VM (NO --control-plane flag):
+kubeadm join 10.0.1.5:6443 \
+  --token abcdef.0123456789abcdef \
+  --discovery-token-ca-cert-hash sha256:xxxx
+```
+
+Worker join is simpler:
+
+```
+kubeadm join (worker)
+│
+├─ 1. TLS BOOTSTRAP — get kubelet certificate
+├─ 2. CONFIGURE KUBELET — write kubelet.conf
+├─ 3. START KUBELET — no static pods (manifests dir is empty)
+├─ 4. REGISTER as worker node
+└─ 5. READY FOR WORKLOADS — scheduler can now place pods here
+```
+
+#### Final State
+
+```
+Control Plane                           Workers
+┌──────────┐ ┌──────────┐ ┌──────────┐ ┌──────────┐ ┌──────────┐
+│ master-0 │ │ master-1 │ │ master-2 │ │ worker-0 │ │ worker-1 │
+│ etcd     │ │ etcd     │ │ etcd     │ │          │ │          │
+│ apiserver│ │ apiserver│ │ apiserver│ │ your-app │ │ your-app │
+│ sched    │ │ sched    │ │ sched    │ │ nginx    │ │ postgres │
+│ ctrl-mgr │ │ ctrl-mgr │ │ ctrl-mgr │ │ kube-    │ │ kube-    │
+│ kubelet  │ │ kubelet  │ │ kubelet  │ │ proxy    │ │ proxy    │
+└──────────┘ └──────────┘ └──────────┘ └──────────┘ └──────────┘
+
+etcd: 3 members, quorum = 2
+API server: 3 instances, load balanced
+scheduler: 1 active (leader elected), 2 standby
+controller-manager: 1 active (leader elected), 2 standby
+```
+
+### 25.2 How OpenShift Installation Differs
+
+| Step | kubeadm (vanilla K8s) | OpenShift |
+|------|----------------------|-----------|
+| **Install tool** | `kubeadm init/join` (manual CLI) | `openshift-install create cluster` (declarative) |
+| **VM provisioning** | You create VMs manually | Installer provisions VMs via Terraform/cloud APIs |
+| **OS** | You install Ubuntu/CentOS manually | RHEL CoreOS — immutable, baked into the install |
+| **Certificate generation** | `kubeadm` generates at init time | Installer generates, then CEO rotates automatically |
+| **etcd setup** | `kubeadm` writes static pod manifest once | Bootstrap node starts etcd first, then CEO manages lifecycle |
+| **Adding members** | `kubeadm join --control-plane` (manual) | CEO's `ClusterMemberController` does it automatically |
+| **Removing members** | `etcdctl member remove` (manual) | CEO's `BootstrapTeardownController` does it automatically |
+| **Config changes** | Edit manifest + restart (manual) | CEO detects → revision → installer → kubelet restart (automatic) |
+| **Node scaling** | `kubeadm join` (manual) | Machine API creates VM + node auto-joins |
+| **Ongoing management** | You (SSH, scripts, kubeadm upgrade) | Operators reconcile continuously |
+
+### 25.3 The OpenShift Bootstrap Process
+
+```
+openshift-install create cluster
+│
+├─ 1. CREATE INFRASTRUCTURE
+│     VPC, subnets, security groups, DNS, load balancers
+│     Provision VMs: 1 bootstrap + 3 masters + N workers
+│
+├─ 2. BOOTSTRAP NODE STARTS
+│     Boots RHEL CoreOS from ignition config
+│     kubelet starts → temporary etcd + kube-apiserver
+│     cluster-etcd-operator (CEO) starts
+│     CEO manages the transition from here
+│
+├─ 3. CONTROL PLANE NODES JOIN
+│     Masters boot from ignition config
+│     CEO detects new nodes → adds etcd members (learner → promote)
+│     API server, scheduler, controller-manager start on each
+│
+├─ 4. BOOTSTRAP TEARDOWN
+│     CEO verifies 3 healthy etcd members
+│     CEO removes bootstrap etcd member
+│     Bootstrap node is destroyed
+│
+├─ 5. WORKER NODES JOIN
+│     Workers boot RHEL CoreOS, kubelet registers
+│     Workloads can be scheduled
+│
+└─ 6. CLUSTER IS READY
+      All operators reconciling, all ClusterOperators Available
+```
+
+### 25.4 The Fundamental Difference
+
+In vanilla K8s with `kubeadm`, the process is **imperative** — you run commands in a specific order, and if something fails, you debug and retry manually.
+
+In OpenShift, the process is **declarative + operator-driven** — you declare the desired state ("I want a 3-master cluster"), and the operators continuously reconcile until reality matches. If a node fails during installation, the operators retry automatically.
+
+This is the same principle traced throughout this document: **observe current state → compare to desired state → act to converge → retry on failure.** OpenShift applies this pattern to the installation process itself.
