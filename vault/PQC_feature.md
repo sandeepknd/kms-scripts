@@ -503,7 +503,7 @@ Protocol: TLSv1.3
 ```bash
 oc debug node/$MASTER -- chroot /host bash -c '
 echo | openssl s_client -connect localhost:6443 -groups X25519 2>&1 | \
-  grep -E "Server Temp Key|Protocol|Cipher"
+  grep -E "Peer Temp Key|Server Temp Key|Protocol|Cipher"
 '
 ```
 
